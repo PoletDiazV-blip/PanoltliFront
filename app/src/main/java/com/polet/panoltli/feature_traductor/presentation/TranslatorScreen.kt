@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Environment
 import android.util.Log
+import android.util.Size
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -66,6 +67,7 @@ fun TranslatorScreen(viewModel: TranslatorViewModel) {
     var isLive by remember { mutableStateOf(false) }
     var liveJob by remember { mutableStateOf<Job?>(null) }
     var captureInFlight by remember { mutableStateOf(false) }
+    var calibrateWord by remember { mutableStateOf("Amor") }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -86,31 +88,6 @@ fun TranslatorScreen(viewModel: TranslatorViewModel) {
     LaunchedEffect(Unit) {
         Log.d("WS", "🖥️ TranslatorScreen visible, forzando conexión...")
         viewModel.connect()
-    }
-
-    // Función para tomar foto y enviarla
-    fun takePhoto() {
-        val name = "foto_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())}.jpg"
-        val file = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), name)
-
-        val outputOptions = ImageCapture.OutputFileOptions.Builder(file).build()
-
-        imageCapture?.takePicture(
-            outputOptions,
-            ContextCompat.getMainExecutor(context),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    Log.d("FRONT_CAM", "✅ Foto guardada en: ${file.absolutePath}")
-                    Toast.makeText(context, "Foto guardada. Enviando al backend...", Toast.LENGTH_SHORT).show()
-
-                    // ✅ Llamada corregida a sendFrame
-                    viewModel.sendFrame(file)
-                }
-                override fun onError(exc: ImageCaptureException) {
-                    Log.e("FRONT_CAM", "❌ Error al guardar foto", exc)
-                }
-            }
-        )
     }
 
     // Función para iniciar grabación (video sin audio)
@@ -143,18 +120,28 @@ fun TranslatorScreen(viewModel: TranslatorViewModel) {
         isRecording = false
     }
 
-    // Captura una foto JPEG en memoria (sin guardar archivo) y la envía al backend
-    fun captureInMemoryFrame() {
-        if (captureInFlight) return
-        val capture = imageCapture ?: return
+    // Captura una foto JPEG en memoria (sin guardar archivo) y la envía al backend.
+    // onFinished se llama siempre, haya éxito o error, para poder encadenar ráfagas.
+    fun captureInMemoryFrame(onFinished: () -> Unit = {}) {
+        if (captureInFlight) {
+            onFinished()
+            return
+        }
+        val capture = imageCapture
+        if (capture == null) {
+            onFinished()
+            return
+        }
         captureInFlight = true
         capture.takePicture(
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     try {
-                        // Con formato JPEG, planes[0] trae los bytes JPEG completos
+                        // Con formato JPEG, planes[0] trae los bytes JPEG completos.
+                        // rewind() asegura leer el buffer desde el inicio.
                         val buffer = image.planes[0].buffer
+                        buffer.rewind()
                         val bytes = ByteArray(buffer.remaining())
                         buffer.get(bytes)
                         viewModel.sendFrameBytes(bytes)
@@ -163,20 +150,50 @@ fun TranslatorScreen(viewModel: TranslatorViewModel) {
                     } finally {
                         captureInFlight = false
                         image.close()
+                        onFinished()
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
                     captureInFlight = false
                     Log.e("FRONT_CAM", "❌ Error capturando frame en vivo", exception)
+                    onFinished()
                 }
             }
         )
     }
 
+    // Foto: el backend recomienda una ráfaga de 3-5 JPEG (~150 ms entre cada uno)
+    // y se queda con la primera/última respuesta EXITO. Se captura en memoria
+    // para no depender del almacenamiento público (scoped storage en Android 10+).
+    fun takePhoto() {
+        if (!state.isConnected) {
+            Toast.makeText(context, "Aún conectando al servidor...", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        Toast.makeText(context, "Enviando foto al backend...", Toast.LENGTH_SHORT).show()
+
+        fun shoot(remaining: Int) {
+            if (remaining <= 0) return
+            captureInMemoryFrame {
+                coroutineScope.launch {
+                    delay(150)
+                    shoot(remaining - 1)
+                }
+            }
+        }
+
+        shoot(4)
+    }
+
     // Modo "traducción en vivo": foto JPEG en memoria cada 500ms, sin guardar archivos
     fun startLive() {
         if (isLive) return
+        if (!state.isConnected) {
+            Toast.makeText(context, "Aún conectando al servidor...", Toast.LENGTH_SHORT).show()
+            return
+        }
         isLive = true
         liveJob = coroutineScope.launch {
             Log.d("FRONT_CAM", "▶️ Traducción en vivo iniciada (foto cada 500ms)")
@@ -195,6 +212,11 @@ fun TranslatorScreen(viewModel: TranslatorViewModel) {
         isLive = false
         liveJob?.cancel()
         liveJob = null
+    }
+
+    // Al salir de la pantalla se detiene el loop para no seguir enviando frames.
+    DisposableEffect(Unit) {
+        onDispose { stopLive() }
     }
 
     Column(
@@ -227,6 +249,10 @@ fun TranslatorScreen(viewModel: TranslatorViewModel) {
 
                             imageCapture = ImageCapture.Builder()
                                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                                // El backend redimensiona a 640x480 de todos modos;
+                                // enviar la resolución completa solo gasta ancho de banda.
+                                .setTargetResolution(Size(640, 480))
+                                .setJpegQuality(60)
                                 .build()
 
                             val recorder = Recorder.Builder().build()
@@ -280,11 +306,78 @@ fun TranslatorScreen(viewModel: TranslatorViewModel) {
                     )
                 }
                 if (!state.isConnected) {
-                    Text(text = "Conectando al servidor...", fontSize = 12.sp, color = TextMuted)
+                    Text(
+                        text = if (state.errorMessage != null) {
+                            "Sin conexión con el backend"
+                        } else {
+                            "Conectando al servidor..."
+                        },
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                    if (state.errorMessage != null) {
+                        TextButton(onClick = { viewModel.connect() }) {
+                            Text("Reintentar conexión", fontSize = 12.sp)
+                        }
+                    }
                 }
                 if (state.errorMessage != null) {
                     Text(text = state.errorMessage!!, color = Color.Red, fontSize = 12.sp)
                 }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Calibración: envía comando de texto por el WS y luego usa frames en vivo.
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = CardBg,
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    text = "Calibrar seña",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMain
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = calibrateWord,
+                        onValueChange = { calibrateWord = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        label = { Text("Palabra (ej. Amor)") }
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            if (state.isCalibrating) {
+                                viewModel.cancelCalibration()
+                            } else {
+                                viewModel.calibrate(calibrateWord, frames = 1)
+                            }
+                        },
+                        enabled = state.isConnected,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (state.isCalibrating) AccentRed else AccentLilac,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text(if (state.isCalibrating) "Cancelar" else "Calibrar")
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Conecta, inicia \"En vivo\", presiona Calibrar y mantén la seña hasta ver CALIBRADO.",
+                    fontSize = 11.sp,
+                    color = TextMuted
+                )
             }
         }
 

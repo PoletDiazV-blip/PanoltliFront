@@ -22,10 +22,6 @@ class HistoryViewModel @Inject constructor(
     private val _state = MutableStateFlow(HistoryState())
     val state: StateFlow<HistoryState> = _state.asStateFlow()
 
-    init {
-        loadHistory()
-    }
-
     fun loadHistory() {
         viewModelScope.launch {
             _state.update { it.copy(isLoading = true, errorMessage = null) }

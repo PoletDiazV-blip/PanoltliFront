@@ -30,6 +30,12 @@ fun HistoryScreen(viewModel: HistoryViewModel) {
     val state by viewModel.state.collectAsState()
     var itemToDelete by remember { mutableStateOf<HistoryItem?>(null) }
 
+    // Recarga cada vez que se entra a la pantalla: el backend guarda las
+    // traducciones nuevas por WebSocket, así que hay que volver a consultarlas.
+    LaunchedEffect(Unit) {
+        viewModel.loadHistory()
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
